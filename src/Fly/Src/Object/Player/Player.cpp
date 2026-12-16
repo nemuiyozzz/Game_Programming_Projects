@@ -282,11 +282,11 @@ void Player::Update(void)
     if (hpDisplay_ > param_.hp)
     {
         hpDisplay_ -= hpDelaySpeed_;
-        if (hpDisplay_ < param_.hp) hpDisplay_ = param_.hp;
+        if (hpDisplay_ < param_.hp) hpDisplay_ = static_cast<float>(param_.hp);
     }
     else
     {
-        hpDisplay_ = param_.hp;
+        hpDisplay_ = static_cast<float>(param_.hp);
     }
 
     if (sword_)
@@ -1036,7 +1036,7 @@ void Player::LevelUp(void)
     param_.maxHp += LEVEL_UP_STAT;
     speed_ += LEVEL_UP_STAT * 0.5f;
     param_.hp = param_.maxHp;
-    hpDisplay_ = param_.hp;
+    hpDisplay_ = static_cast<float>(param_.hp);
 
     int required = CalcRequiredExp(param_.level - 1);
     experience_ -= required;
