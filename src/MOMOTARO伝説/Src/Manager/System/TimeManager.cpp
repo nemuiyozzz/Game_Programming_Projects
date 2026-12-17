@@ -1,0 +1,126 @@
+#include "TimeManager.h"
+
+namespace
+{
+	// 数値定数
+	constexpr float VALUE_ZERO_F = 0.0f;
+	constexpr float VALUE_ONE_F = 1.0f;
+}
+
+// 静的インスタンスの初期化
+TimeManager* TimeManager::instance_ = nullptr;
+
+void TimeManager::CreateInstance(void)
+{
+	if (instance_ == nullptr)
+	{
+		instance_ = new TimeManager();
+	}
+	instance_->Initialize();
+}
+
+TimeManager& TimeManager::GetInstance(void)
+{
+	return *instance_;
+}
+
+void TimeManager::DestroyInstance(void)
+{
+	if (instance_)
+	{
+		delete instance_;
+		instance_ = nullptr;
+	}
+}
+
+TimeManager::TimeManager(void)
+	: gameTime_(VALUE_ZERO_F)
+	, gameSpeed_(VALUE_ONE_F)
+	, deltaTime_(VALUE_ZERO_F)
+	, isPaused_(false)
+{
+}
+
+void TimeManager::Reset(void)
+{
+	timers_.clear();
+	previousTime_ = std::chrono::steady_clock::now();
+}
+
+void TimeManager::Initialize(void)
+{
+	timers_.clear();
+	deltaTime_ = VALUE_ZERO_F;
+
+	// 初期化時の時間を記録
+	previousTime_ = std::chrono::steady_clock::now();
+}
+
+void TimeManager::Update(void)
+{
+	// 現在時刻を取得し、前フレームからの経過時間を計算
+	auto currentTime = std::chrono::steady_clock::now();
+	std::chrono::duration<float> elapsedTime = currentTime - previousTime_;
+	previousTime_ = currentTime;
+
+	if (isPaused_)
+	{
+		deltaTime_ = VALUE_ZERO_F;
+		return;
+	}
+
+	deltaTime_ = elapsedTime.count();
+
+	// ゲーム内時間の更新
+	gameTime_ += deltaTime_ * gameSpeed_;
+
+	// 登録されている全タイマーの更新
+	for (auto& pair : timers_)
+	{
+		Timer& timer = pair.second;
+		if (timer.timeLeft > VALUE_ZERO_F)
+		{
+			timer.timeLeft -= deltaTime_;
+		}
+	}
+}
+
+void TimeManager::StartTimer(const std::string& _timerId, float _duration)
+{
+	// 新規追加または上書きでタイマーを開始
+	timers_[_timerId] = { _duration, _duration };
+}
+
+bool TimeManager::IsTimerFinished(const std::string& _timerId) const
+{
+	auto it = timers_.find(_timerId);
+
+	// タイマーが存在しない場合は終了しているとみなす
+	if (it == timers_.end())
+	{
+		return true;
+	}
+
+	return it->second.timeLeft <= VALUE_ZERO_F;
+}
+
+void TimeManager::ResetTimer(const std::string& _timerId)
+{
+	auto it = timers_.find(_timerId);
+	if (it != timers_.end())
+	{
+		// 開始時の持続時間で残り時間をリセット
+		it->second.timeLeft = it->second.duration;
+	}
+}
+
+float TimeManager::GetDeltaTime(void) const
+{
+#ifdef _DEBUG
+	// デバッグ用の固定デルタタイム
+	constexpr float FIXED_DELTA_TIME = 1.0f / 60.0f;
+	return FIXED_DELTA_TIME;
+#else
+	return deltaTime_;
+#endif
+}

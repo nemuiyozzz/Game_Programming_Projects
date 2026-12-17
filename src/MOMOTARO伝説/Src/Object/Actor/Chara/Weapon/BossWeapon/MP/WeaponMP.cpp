@@ -1,0 +1,202 @@
+#include "WeaponMP.h"
+
+#include <DxLib.h>
+#include "../../../../../../Manager/Generic/ResourceManager.h"
+#include "../../../../../../Utility/UtilityMath.h"
+#include "../../../../../Collider/ColliderBase.h"
+#include "../../../../../Collider/ColliderSphere.h"
+#include "../../../../../Collider/ColliderLine.h"
+#include "../../../../../Collision/CollisionController.h"
+#include "../../Bullet/Boss/BBulletMissile.h"
+
+WeaponMP::WeaponMP(void)
+	: isLR_(false)
+	, muzzleCount_(0)
+	, bulletDir_({ 0.0f, 0.0f, 1.0f })
+	, attackCount_(0)
+	, outCount_(0)
+{
+	for (int i = 0; i < MUZZLE_MAX_COUNT; ++i)
+	{
+		muzzlePos_[i] = { 0,0,0 };
+	}
+}
+
+void WeaponMP::ReleasePost(void)
+{
+}
+
+void WeaponMP::Load(void)
+{
+	transform_.SetModel(ResourceManager::GetInstance().LoadModelDuplicate(ResourceManager::SRC::MODEL_BOSS_WEAPON_RK));
+}
+
+void WeaponMP::InitTransform(void)
+{
+	transform_.scl = WEAPON_SIZE;
+	transform_.quaRot = Quaternion::GetIdentity();
+	transform_.quaRotLocal = Quaternion::GetIdentity();
+
+	transform_.pos = MV1GetFramePosition(bone_.transform.modelId, bone_.id);
+	transform_.Update();
+}
+
+void WeaponMP::InitCollider(void)
+{
+	ColliderLine* colLine = new ColliderLine(ColliderBase::TAG::STAGE, &transform_, LINE_START_POS, LINE_END_POS);
+	ownColliders_[static_cast<int>(ColliderBase::TAG::STAGE)].push_back(colLine);
+
+	ColliderSphere* colSphere = new ColliderSphere(
+		tag_, &transform_, SPHERE_START_POS, SPHERE_RADIUS);
+	ownColliders_[static_cast<int>(tag_)].push_back(colSphere);
+	colSphere->SetTrigger(false);
+
+	CollisionController::GetInstance().RegisterActor(this);
+}
+
+void WeaponMP::InitAnimation(void)
+{
+}
+
+void WeaponMP::InitPost(void)
+{
+	isAlive_ = true;
+	localPos_ = LINE_START_POS;
+	stateChanges_.emplace(static_cast<int>(STATE::IDLE), std::bind(&WeaponMP::ChangeStateIdle, this));
+	stateChanges_.emplace(static_cast<int>(STATE::ATTACK), std::bind(&WeaponMP::ChangeStateAttack, this));
+	stateChanges_.emplace(static_cast<int>(STATE::END), std::bind(&WeaponMP::ChangeStateEnd, this));
+	ChangeState(STATE::IDLE);
+
+	for (int i = 0; i < MUZZLE_MAX_COUNT; ++i)
+	{
+		muzzlePos_[i] = MUZZLE_POS[i];
+	}
+}
+
+void WeaponMP::UpdateProcess(void)
+{
+	// HPがなくなったら死亡処理（左右共通）
+	if (hp_ <= 0 && isAlive_)
+	{
+		ChangeState(static_cast<int>(STATE::END));
+	}
+
+	for (const auto& bullet : bullets_)
+	{
+		bullet->SetPlayerPos(bone_.playerPos);
+		bullet->Update();
+	}
+
+	if (stateUpdate_)
+	{
+		stateUpdate_();
+	}
+}
+
+void WeaponMP::UpdateProcessPost(void)
+{
+}
+
+void WeaponMP::DrawPre(void)
+{
+	for (const auto& bullet : bullets_)
+	{
+		if (bullet->GetIsAlive())
+		{
+			bullet->Draw();
+		}
+	}
+}
+
+void WeaponMP::LookPlayer(void)
+{
+	transform_.quaRot = bone_.transform.quaRot;
+}
+
+void WeaponMP::ChangeStateIdle(void)
+{
+	stateUpdate_ = std::bind(&WeaponMP::UpdateIdle, this);
+}
+
+void WeaponMP::ChangeStateAttack(void)
+{
+	stateUpdate_ = std::bind(&WeaponMP::UpdateAttack, this);
+	attackCount_ = 0;
+	outCount_ = 0;
+}
+
+void WeaponMP::ChangeStateEnd(void)
+{
+	stateUpdate_ = std::bind(&WeaponMP::UpdateEnd, this);
+	isAlive_ = false;
+	CollisionController::GetInstance().SetCollisionActive(this, tag_, false);
+	jumpPow_ = JUMP_POW;
+	isJump_ = true;
+	moveDir_ = VSub(transform_.pos, bone_.transform.pos);
+	moveDir_.y = 0.0f;
+	moveDir_ = VNorm(moveDir_);
+}
+
+void WeaponMP::UpdateAttack(void)
+{
+	LookPlayer();
+	transform_.pos = MV1GetFramePosition(bone_.transform.modelId, bone_.id);
+	outCount_++;
+
+	if (outCount_ >= ATTACK_DELAY)
+	{
+		CreateBullets();
+		attackCount_++;
+		outCount_ = 0;
+	}
+
+	if (attackCount_ >= MAX_ATTACK_COUNT)
+	{
+		ChangeState(STATE::IDLE);
+	}
+}
+
+void WeaponMP::UpdateIdle(void)
+{
+	LookPlayer();
+	transform_.pos = MV1GetFramePosition(bone_.transform.modelId, bone_.id);
+}
+
+void WeaponMP::CreateBullets(void)
+{
+	std::shared_ptr<BBulletBase> bullet = GetValidBullet();
+
+	VECTOR localRotPos = transform_.quaRot.RotatePosition(muzzlePos_[muzzleCount_]);
+
+	VECTOR bulletPos = VAdd(transform_.pos, localRotPos);
+
+	bullet->CreateBullets(bulletPos, bulletDir_, ATTACK_RADIUS);
+	bullet->ReSetBullets();
+	bullet->SetTransform(transform_);
+	bullet->SetPlayerPos(bone_.playerPos);
+
+	// 左右に応じた落下高度のオフセット計算（定数化適用）
+	int stepOffset = isLR_ ? EVEN_OFFSET : ODD_OFFSET;
+	float maxPos = MIN_FALL_POS + (UP_FALL_POS * (muzzleCount_ * INDEX_STEP + stepOffset));
+	bullet->SetUpMaxPos(maxPos);
+
+	muzzleCount_++;
+	if (muzzleCount_ >= MUZZLE_MAX_COUNT / HALF_MUZZLE_DIVISOR)
+	{
+		muzzleCount_ = 0;
+	}
+}
+
+std::shared_ptr<BBulletBase> WeaponMP::GetValidBullet(void)
+{
+	for (const auto& bullet : bullets_)
+	{
+		if (!bullet->GetIsAlive()) return bullet;
+	}
+
+	std::shared_ptr<BBulletBase> bullet = std::make_shared<BBulletMissile>();
+	bullets_.emplace_back(bullet);
+	bullet->Init();
+	bullet->Load();
+	return bullet;
+}

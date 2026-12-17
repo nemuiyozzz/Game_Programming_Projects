@@ -1,0 +1,675 @@
+#include "Camera.h"
+#include <DxLib.h>
+#include <algorithm>
+#include <EffekseerForDXLib.h>
+#include "../Utility/UtilityMath.h"
+#include "../Manager/Generic/KeyConfInputManager.h"
+#include "../Manager/System/TimeManager.h"
+#include "../Manager/Generic/ResourceManager.h"
+#include "../Object/Collision/CollisionController.h"
+#include "../Object/Common/Transform.h"
+#include "../Object/Collider/ColliderBase.h"
+#include "../Object/Collider/ColliderModel.h"
+#include "../Object/Collider/ColliderSphere.h"
+#include "../Application.h"
+
+Camera::Camera(void)
+	: ActorBase::ActorBase()
+	, followTransform_(nullptr)
+	, mode_(MODE::NONE)
+	, angles_(UtilityMath::VECTOR_ZERO)
+	, rotY_(Quaternion::GetIdentity())
+	, targetPos_(UtilityMath::VECTOR_ZERO)
+	, prePos_(UtilityMath::VECTOR_ZERO)
+	, isLockOn_(false)
+	, lockOnParam_()
+	, lockOnTarget_(LOCKON_TARGET::NONE)
+	, followDistScale_(1.0f)
+	, easingFromPos_(UtilityMath::VECTOR_ZERO)
+	, easingFromTarget_(UtilityMath::VECTOR_ZERO)
+	, easingTerm_(0.0f)
+{
+}
+
+void Camera::InitCollider(void)
+{
+	// 主に地面との衝突で使用する球体コライダ
+	ColliderSphere* colliderSphere = new ColliderSphere
+	(ColliderBase::TAG::CAMERA, &transform_, UtilityMath::VECTOR_ZERO,
+		COL_CAPSULE_SPHERE);
+	ownColliders_[static_cast<int>(ColliderBase::TAG::CAMERA)].push_back(colliderSphere);
+
+	colliderSphere->SetTrigger(false);
+
+	CollisionController::GetInstance().RegisterActor(this);
+}
+
+void Camera::InitPost(void)
+{
+	// 初期化処理
+	ChangeMode(MODE::NONE);
+	lockOnTarget_ = LOCKON_TARGET::NONE;
+}
+
+void Camera::Update(void)
+{
+	// 更新前情報
+	prePos_ = transform_.pos;
+
+	// 各状態別処理
+	if (update_)
+	{
+		update_();
+	}
+}
+
+void Camera::SetBeforeDraw(void)
+{
+	// クリップ距離を設定する(SetDrawScreenでリセットされる)
+	SetCameraNearFar(VIEW_NEAR, VIEW_FAR);
+
+	// カメラの設定(位置と注視点による制御)
+	SetCameraPositionAndTargetAndUpVec(
+		transform_.pos, 
+		targetPos_, 
+		transform_.GetUp()
+	);
+
+	// DXライブラリのカメラとEffekseerのカメラを同期する。
+	Effekseer_Sync3DSetting();
+}
+
+void Camera::DrawDebug(void)
+{
+#ifdef _DEBUG
+
+	if (followTransform_ == nullptr) { return; }
+
+	VECTOR target = VSub(lockOnParam_.pos, VGet(followTransform_->pos.x, lockOnParam_.pos.y, followTransform_->pos.z));
+	float tan = atan2f(target.x, target.z);
+	VECTOR rotY = rotY_.ConvertToEuler();
+
+	DrawFormatString(0, 32, 0xffffff, "Camera(pos(%.1f, %.1f, %.1f), \nangle(%.1f°, %.1f°, %.1f°)),rotY(%.1f°, %.1f°, %.1f°))"
+		, transform_.pos.x, transform_.pos.y, transform_.pos.z
+		, UtilityMath::Rad2DegF(angles_.x), UtilityMath::Rad2DegF(angles_.y), UtilityMath::Rad2DegF(angles_.z)
+		, UtilityMath::Rad2DegF(rotY.x), UtilityMath::Rad2DegF(rotY.y), UtilityMath::Rad2DegF(rotY.z));
+
+	const std::array<std::string, static_cast<int>(LOCKON_TARGET::MAX) + 1> TARGET_NAME
+		= { "なし", "ボス胴体", "左マシンガン", "右マシンガン", "左大砲", "右大砲", "左ミサイル", "左ミサイル", "レーザー" };
+	std::string targetText = "追従対象：";
+	targetText += TARGET_NAME.at(static_cast<int>(lockOnTarget_) + 1);
+
+	DrawString(Application::SCREEN_SIZE_X - 200, 0, targetText.c_str(), 0xff0000);
+#endif
+}
+
+VECTOR Camera::GetForward(void) const
+{
+	return UtilityMath::VNormalize(VSub(targetPos_, transform_.pos));
+}
+
+void Camera::ChangeMode(MODE _mode)
+{
+	// カメラの初期設定
+	SetDefault();
+
+	// カメラモードの変更
+	mode_ = _mode;
+
+	// 変更時の初期化処理
+	switch (mode_)
+	{
+		// 定点カメラ状態
+		case Camera::MODE::FIXED_POINT:
+			update_ = [this]() { SetBeforeDrawFixedPoint(); };
+			break;
+
+		// フリーカメラ
+		case Camera::MODE::FREE:
+			update_ = [this]() { SetBeforeDrawFree(); };
+			break;
+
+		// プレイヤー追従
+		case Camera::MODE::PLAYER_FOLLOW:
+			update_ = [this]() { SetBeforeDrawFollowPlayer(); };
+			break;
+
+		// ボス追従
+		case Camera::MODE::BOSS_FOLLOW:
+			update_ = [this]() { SetBeforeDrawFollowBoss(); };
+			break;
+
+		default:
+			break;
+	}
+}
+
+void Camera::SetLockOnTargets(LOCKON_TARGET _target, const VECTOR& _targetPos, int _targetHp)
+{
+	if (!targetsParam_.empty())
+	{
+		if (_targetHp <= 0)
+		{
+			// 追従対象が無効時、追従リストから除外させる
+			if (targetsParam_.contains(_target))
+			{
+				targetsParam_.erase(_target);
+			}
+
+			// ターゲット無効時、再抽選
+			if (lockOnTarget_ == _target)
+			{
+				LockOnChoice();
+			}
+
+			return;
+		}
+
+		if (targetsParam_.contains(_target))
+		{
+			// 追従リストに追従対象がある場合、対象にする
+			targetsParam_.at(_target)->pos = _targetPos;
+			targetsParam_.at(_target)->hp = _targetHp;
+
+			return;
+		}
+	}
+
+	// ロックオン対象のHPが0の場合、処理終了
+	if (_targetHp <= 0) { return; }
+
+	// 対象をリストに追加
+	std::unique_ptr<TargetParam> param = std::make_unique<TargetParam>();
+	param->hp = param->maxHp = _targetHp;
+	param->pos = _targetPos;
+	targetsParam_.emplace(_target, std::move(param));
+}
+
+void Camera::LockOnChoice(void)
+{
+	/* ロックオン対象選択処理 */
+
+	float vecSize = POS_SPACE_MAX;
+	LOCKON_TARGET lockTarget = LOCKON_TARGET::NONE;
+
+	// ターゲット未割当時、処理終了
+	if (targetsParam_.empty()) { return; }
+
+	if (!isLockOn_)
+	{
+		for (auto& [target, param] : targetsParam_)
+		{
+			if (lockOnTarget_ == target) { continue; }
+
+			VECTOR posFollow = VGet(param->pos.x, 0.0f, param->pos.z);
+			VECTOR posCamera = VGet(transform_.pos.x, 0.0f, transform_.pos.z);
+
+			// 最も近い対象範囲内にいる対象を追尾
+			float sizeXZ = std::abs(VSize(VSub(posFollow, posCamera)));
+
+			if (sizeXZ < vecSize
+				&& sizeXZ <= POS_SPACE_MAX && sizeXZ >= POS_SPACE_MIN)
+			{
+				vecSize = sizeXZ;
+				lockTarget = target;
+			}
+		}
+	}
+	else
+	{
+		int moveCount = 0;
+
+		// マウスホイールの回転量
+		moveCount += KeyConfInputManager::GetInstance().GetMouseWheelVolume();
+
+		// パッド・キーボードによる切り替え
+		if (KeyConfInputManager::GetInstance().IsTriggerDown("TARGET_CHANGE_LEFT"))
+		{
+			moveCount -= 1;
+		}
+
+		if (KeyConfInputManager::GetInstance().IsTriggerDown("TARGET_CHANGE_RIGHT"))
+		{
+			moveCount += 1;
+		}
+
+		if (moveCount != 0)
+		{
+			// ロックオン対象の切替
+			constexpr int TARGET_MAX = static_cast<int>(LOCKON_TARGET::MAX);
+			int base = static_cast<int>(lockOnTarget_);
+			int target = ((base + moveCount) % TARGET_MAX);
+			bool isChange = false;
+
+			for (int i = 0; i < TARGET_MAX; i++)
+			{
+				target = ((TARGET_MAX + base + moveCount + i) % TARGET_MAX);
+
+				if (target == base) { continue; }
+
+				// 追従対象が有効ならば、検索終了
+				if (targetsParam_.contains(static_cast<LOCKON_TARGET>(target))
+					|| isChange)
+				{
+					isChange = true;
+					break;
+				}
+			}
+
+			if (!isChange)
+			{
+				return;
+			}
+
+			lockTarget = static_cast<LOCKON_TARGET>(target);
+		}
+	}
+	if (lockTarget == LOCKON_TARGET::NONE) { return; }
+
+	// ロックオン切り替え時にイージング開始点を記録
+	easingFromPos_ = transform_.pos;
+	easingFromTarget_ = targetPos_;
+	easingTerm_ = 0.0f;
+
+	// ロックオン状態を有効化
+	isLockOn_ = true;
+	lockOnTarget_ = lockTarget;
+	lockOnParam_ = *targetsParam_.at(lockOnTarget_);
+}
+
+void Camera::FollowLockOnPosition(void)
+{
+	if (targetsParam_.empty() || lockOnTarget_ == LOCKON_TARGET::NONE) { return; }
+
+	// 追従対象が一定以上、追従対象が無効時、ロックオン解除
+	if (IsUnLockTarget())
+	{
+		lockOnParam_ = TargetParam();
+		isLockOn_ = false;
+		return;
+	}
+	
+	lockOnParam_ = *targetsParam_.at(lockOnTarget_);
+}
+
+void Camera::SetIsLockOn(bool _isLockOn)
+{
+	// ロックオン解除時、アングルとY軸回転を同期
+	if (isLockOn_ && !_isLockOn)
+	{
+		SyncAngleYFromRotY();
+	}
+
+	// 切り替え時、現在の位置と注視点をイージング開始点として記録
+	if (isLockOn_ != _isLockOn)
+	{
+		easingFromPos_ = transform_.pos;
+		easingFromTarget_ = targetPos_;
+		easingTerm_ = 0.0f;
+	}
+
+	if (_isLockOn)
+	{
+		LockOnChoice();
+	}
+
+	isLockOn_ = _isLockOn;
+}
+
+void Camera::SetDefault(void)
+{
+	// カメラの初期設定
+	transform_.pos = DEFAULT_POS;
+
+	// カメラ角
+	angles_ = DEFAULT_ANGLES;
+	transform_.quaRot = Quaternion::GetIdentity();
+
+	// 注視点
+	targetPos_ = UtilityMath::VECTOR_ZERO;
+}
+
+void Camera::SyncFollow(void)
+{
+	// 同期先の位置
+	VECTOR pos = followTransform_->pos;
+
+	// Y軸
+	rotY_ = Quaternion::CreateAngleAxis(angles_.y, UtilityMath::AXIS_Y);
+
+	if (isLockOn_) 
+	{
+		// 追従位置 = ロックオン位置 - 追従座標
+		VECTOR target = followTransform_->pos;
+		target.y = lockOnParam_.pos.y;
+		VECTOR toTarget = VSub(lockOnParam_.pos, target);
+		
+
+		// XZ平面に投影（Y成分を無視）してY軸回転角を求める
+		float yAngle = atan2(toTarget.x, toTarget.z);
+
+		rotY_ = Quaternion::CreateAngleAxis(yAngle, UtilityMath::AXIS_Y);
+	}
+	
+	// Y軸 + X軸
+	transform_.quaRot = rotY_.Multiply(Quaternion::CreateAngleAxis(angles_.x, UtilityMath::AXIS_X));
+
+	
+	// 注視点
+	VECTOR localPos = transform_.quaRot.RotatePosition(FOLLOW_TARGET_LOCAL_POS);
+	VECTOR newTarget = VAdd(pos, localPos);
+
+
+	if (isLockOn_)
+	{
+		VECTOR lockOn = VAdd(pos, VSub(lockOnParam_.pos, pos));
+		lockOn.y = std::clamp(lockOn.y, -TARGET_POS_MAX_Y, TARGET_POS_MAX_Y);
+		newTarget = lockOn;
+	}
+
+	// カメラ位置
+	const VECTOR LOCAL_POS = ((isLockOn_) ? FOLLOW_LOCAL_POS_LOCKON : FOLLOW_LOCAL_POS);
+	VECTOR scaledLocalPos = VScale(LOCAL_POS, followDistScale_);
+	localPos = transform_.quaRot.RotatePosition(scaledLocalPos);
+	VECTOR newCamPos = VAdd(pos, localPos);
+
+    // イージング中は EasingChangeTarget() で補間、完了後はそのまま代入
+    if (easingTerm_ < 1.0f)
+    {
+        transform_.pos = EasingChangeTarget(easingFromPos_,    newCamPos, easingTerm_);
+        targetPos_     = EasingChangeTarget(easingFromTarget_, newTarget, easingTerm_);
+    }
+    else
+    {
+        transform_.pos = newCamPos;
+        targetPos_     = newTarget;
+    }
+}
+
+void Camera::SyncAngleYFromRotY(void)
+{
+	// rotY_が示す前方ベクトルをXZ平面上で求める
+	VECTOR forward = rotY_.RotatePosition(UtilityMath::DIR_FORWARD);
+
+	// atan2でY軸角度を逆算し、angles_.yに書き戻す
+	angles_.y = atan2f(forward.x, forward.z);
+
+	SyncFollow();
+}
+
+void Camera::SetBeforeDrawFixedPoint(void)
+{
+	// 何もしない
+	transform_.Update();
+}
+
+void Camera::SetBeforeDrawFree(void)
+{
+	// カメラ操作(回転)
+	ProcessRot(false);
+	
+	// カメラ操作(移動)
+	ProcessMove();
+
+	// Y軸
+	rotY_ = Quaternion::CreateAngleAxis(angles_.y, UtilityMath::AXIS_Y);
+
+	// Y軸 + X軸
+	transform_.quaRot = rotY_.Multiply(Quaternion::CreateAngleAxis(angles_.x, UtilityMath::AXIS_X));
+
+	// 注視点更新
+	targetPos_ = VAdd(transform_.pos, transform_.quaRot.RotatePosition(FOLLOW_TARGET_LOCAL_POS));
+}
+
+void Camera::SetBeforeDrawFollowPlayer(void)
+{
+	if (KeyConfInputManager::GetInstance().IsTriggerDown("LOCK_ON"))
+	{
+		if (!isLockOn_)
+		{
+			// ロックオン有効化
+			LockOnChoice();
+		}
+		else
+		{
+			// ロックオン無効化
+			SetIsLockOn(false);
+		}
+	}
+
+	// ロックオン時、常に追従位置を取得する
+	if (isLockOn_)
+	{
+		if (IsInputLockOnSelect())
+		{
+			// ロックオン対象切替
+			LockOnChoice();
+		}
+
+		// カメラをロックオン対象に追従
+		FollowLockOnPosition();
+	}
+
+	// ターゲット対象切替時のイージング進行
+	if (easingTerm_ < 1.0f)
+	{
+		easingTerm_ += TimeManager::GetInstance().GetDeltaTime() / LOCKON_DURATION;
+		easingTerm_ = std::clamp(easingTerm_, 0.0f, 1.0f);
+	}
+
+	// カメラ位置の補間
+	transform_.pos = UtilityMath::Lerp(prePos_, transform_.pos, LERP_RATE_MOVE);
+
+	// カメラ操作(回転)
+	if (!isLockOn_)
+	{
+		ProcessRot(true);
+	}
+
+	// 追従対象との相対位置を同期
+	SyncFollow();
+
+	// 地面下に移動制限を掛ける
+	if (transform_.pos.y < RESOLVE_FOLLOW_POS_MIN_Y)
+	{
+		transform_.pos.y = RESOLVE_FOLLOW_POS_MIN_Y;
+	}
+}
+
+bool Camera::IsInputLockOnSelect(void)const
+{
+	return (KeyConfInputManager::GetInstance().GetMouseWheelVolume() != 0
+		|| KeyConfInputManager::GetInstance().IsTriggerDown("TARGET_CHANGE_LEFT")
+		|| KeyConfInputManager::GetInstance().IsTriggerDown("TARGET_CHANGE_RIGHT"));
+}
+
+bool Camera::IsUnLockTarget(void) const
+{
+	// 追従対象が一定以上、追従対象が無効時、ロックオン解除
+	return (!targetsParam_.contains(static_cast<LOCKON_TARGET>(lockOnTarget_))
+			|| targetsParam_.at(lockOnTarget_)->pos.y > TARGET_POS_MAX_Y);
+}
+
+void Camera::SetBeforeDrawFollowBoss(void)
+{
+	// カメラ位置の補間
+	transform_.pos = UtilityMath::Lerp(prePos_, transform_.pos, LERP_RATE_MOVE);
+
+	// 同期先の位置
+	VECTOR pos = followTransform_->pos;
+	angles_ = DEFAULT_ANGLES;
+	// Y軸
+	rotY_ = Quaternion::CreateAngleAxis(angles_.y, UtilityMath::AXIS_Y);
+
+	// 注視点
+	VECTOR localPos = transform_.quaRot.RotatePosition(FOLLOW_TARGET_LOCAL_POS);
+	VECTOR newTarget = VAdd(pos, localPos);
+
+	// カメラ位置
+	const VECTOR LOCAL_POS = (BOSS_CAMERA_POS);
+	VECTOR scaledLocalPos = VScale(LOCAL_POS, followDistScale_);
+	localPos = transform_.quaRot.RotatePosition(scaledLocalPos);
+	VECTOR newCamPos = VAdd(pos, localPos);
+
+	if (easingTerm_ < 1.0f)
+	{
+		// イージング中は座標を補間
+		transform_.pos = EasingChangeTarget(easingFromPos_, newCamPos, easingTerm_);
+		targetPos_ = EasingChangeTarget(easingFromTarget_, newTarget, easingTerm_);
+	}
+	else
+	{
+		// 補間完了時、そのまま代入
+		transform_.pos = newCamPos;
+		targetPos_ = newTarget;
+	}
+}
+
+void Camera::ProcessMove(void)
+{
+	VECTOR moveDir = KeyConfInputManager::GetInstance().GetLeftStickDirection();
+
+	// 移動処理
+	if (!UtilityMath::EqualsVZero(moveDir))
+	{
+		// 現在の向きからの進行方向を取得
+		VECTOR direction = UtilityMath::VNormalize((transform_.quaRot.RotatePosition(moveDir)));
+
+		// 移動させたい方向に移動量をかける(=移動量)
+		VECTOR movePow = VScale(direction, CAMERA_MOVE_SPEED);
+
+		// カメラ位置も注視点も移動させる
+		transform_.pos = VAdd(transform_.pos, movePow);
+		targetPos_ = VAdd(targetPos_, movePow);
+	}
+}
+
+void Camera::ProcessRot(bool _isLimit)
+{
+	// マウス回転
+	RotationMouse(_isLimit);
+
+	// 方向回転によるXYZの移動(ゲームパッド)
+	RotationGamePad(_isLimit);
+}
+
+void Camera::RotationMouse(bool _isLimit)
+{
+	// マウス移動量
+	Vector2F mouseMove = KeyConfInputManager::GetInstance().GetMouseVelocityAndFixCenter();
+
+	// マウス移動量がしきい値未満の場合０にする
+	mouseMove.x = ((std::abs(mouseMove.x) > MOUSE_MOVE_THRESHOLD) ? mouseMove.x : 0.0f);
+	mouseMove.y = ((std::abs(mouseMove.y) > MOUSE_MOVE_THRESHOLD) ? mouseMove.y : 0.0f);
+
+	// マウス感度を適用
+	auto& sensitivity = KeyConfInputManager::GetInstance().GetMouseSensitivity();
+	mouseMove.x *= sensitivity.x;
+	mouseMove.y *= sensitivity.y;
+
+	// 操作反転を適用
+	if (sensitivity.invertX)
+	{
+		mouseMove.x = -mouseMove.x;
+	}
+	if (sensitivity.invertY)
+	{
+		mouseMove.y = -mouseMove.y;
+	}
+
+	if (!UtilityMath::EqualsVZero(mouseMove))
+	{
+		// カメラ回転を
+		angles_.x += (mouseMove.y * ROT_POW_MOUSE);
+		angles_.y += (mouseMove.x * ROT_POW_MOUSE);
+
+		if (_isLimit)
+		{
+			angles_.x = std::clamp(angles_.x, -LIMIT_X_DOWN, LIMIT_X_UP);
+		}
+	}
+}
+
+void Camera::RotationGamePad(bool _isLimit)
+{
+	Vector2F rightStick = KeyConfInputManager::GetInstance().GetRightStick();
+
+	// 取得したX, Yの値をVECTOR型のX, Zに割り当てる
+	VECTOR dir = VGet(rightStick.x, 0.0f, rightStick.y);
+
+	if (!UtilityMath::EqualsVZero(dir))
+	{
+		// 右スティック左右の傾き
+		angles_.y += (dir.x * ROT_POW_RAD);
+
+		// 右スティック上下の傾き
+		angles_.x += (dir.z * ROT_POW_RAD);
+
+		if (_isLimit)
+		{
+			// 角度制限
+			angles_.x = std::clamp(angles_.x, -LIMIT_X_DOWN, LIMIT_X_UP);
+		}
+	}
+}
+
+void Camera::Collision(void)
+{
+	const auto& collisionController = CollisionController::GetInstance();
+
+	using TAG = ColliderBase::TAG;
+
+	followDistScale_ = std::clamp(followDistScale_, FOLLOW_DIST_MIN_SCALE, 1.0f);
+
+	// ステージに当たっているかチェック
+	if (collisionController.IsTagCollidingWithTag(TAG::CAMERA, TAG::STAGE))
+	{
+		VECTOR hitPosition = collisionController.IsActorHitPosWithTag(this, TAG::STAGE);
+
+		if (VSize(hitPosition) > 0.0f)
+		{
+			if (transform_.pos.y < prePos_.y)
+			{
+				transform_.pos.y = prePos_.y;
+			}
+		}
+	}
+}
+
+void Camera::ResolveCollision(void)
+{
+	// プレイヤー追従中のみ押し出しを有効にする
+	if (mode_ != MODE::PLAYER_FOLLOW) { return; }
+
+	// 衝突判定
+	Collision();
+
+	// 地面下に移動制限を掛ける
+	if (transform_.pos.y < RESOLVE_FOLLOW_POS_MIN_Y)
+	{
+		transform_.pos.y = RESOLVE_FOLLOW_POS_MIN_Y;
+	}
+}
+
+VECTOR Camera::EasingChangeTarget(const VECTOR& _fromVec, const VECTOR& _toVec, float term)
+{
+	 /* QuadInOut イージング
+	   t < 0.5 : 加速フェーズ (2t^2)
+	   t >= 0.5: 減速フェーズ (1 - (-2t+2)^2 / 2)
+	*/
+	term = std::clamp(term, 0.0f, 1.0f);
+
+	// 開始イージング
+	const float QUAD_IN = (2.0f * term * term);
+
+	// 終了イージング
+	const float QUAD_OUT = (1.0f - (-2.0f * term + 2.0f) * (-2.0f * term + 2.0f) / 2.0f);
+
+	// イージング位置が中間を超えたらイージング方法を切り替える
+	const float MIDDLE = 0.5f;
+	const float easedT = ((term < MIDDLE) ? QUAD_IN : QUAD_OUT);
+
+	return VGet(_fromVec.x + (_toVec.x - _fromVec.x) * easedT,
+				_fromVec.y + (_toVec.y - _fromVec.y) * easedT,
+				_fromVec.z + (_toVec.z - _fromVec.z) * easedT);
+}
